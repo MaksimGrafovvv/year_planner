@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import json
 import sys
 import uuid
@@ -34,7 +35,15 @@ FIELDS = {
     "start": "Дата начала (ГГГГ-ММ-ДД)", "track": "Трек (1–10)",
     "duration": "Длительность, дней", "intensity": "Напряжённость (1–5)",
 }
-
+TEMPLATE_FIELDS = {
+    "name": "Название", "text": "Описание", "tag": "Тег",
+    "track": "Трек (1–10)", "duration": "Длительность, дней",
+    "intensity": "Напряжённость (1–5)", "start": "Начало (ГГГГ-ММ-ДД)",
+    "end": "Окончание (ГГГГ-ММ-ДД)", "interval": "Интервал, дней (для N-дней)",
+    "flexibility": "Гибкость ± дней",
+}
+REPEAT_MODES = ("Ежедневно", "Еженедельно", "Ежемесячно", "Каждые N дней")
+REPEAT_KEYS = ("daily", "weekly", "monthly", "interval")
 
 def uid() -> str:
     return uuid.uuid4().hex[:8]
@@ -68,6 +77,7 @@ class Task:
     duration: int
     intensity: int
     color: str
+    template_id: str = ""
 
     @property
     def start_date(self) -> date:
@@ -90,7 +100,7 @@ class Task:
             str(data.get("name", "Новая задача")), str(data.get("text", "")),
             str(data.get("tag", "")), date.fromisoformat(str(data.get("start", date.today().isoformat()))).isoformat(),
             int(data.get("duration", 1)), int(data.get("intensity", 3)),
-            str(data.get("color", PALETTE[0])),
+            str(data.get("color", PALETTE[0])), str(data.get("template_id", "")),
         )
         if not 1 <= task.track <= TRACKS:
             raise ValueError(f"Некорректный таск у задачи «{task.name}»")
@@ -100,6 +110,55 @@ class Task:
             raise ValueError(f"Некорректная напряжённость у задачи «{task.name}»")
         rgb(task.color)
         return task
+
+
+@dataclass(slots=True)
+class TaskTemplate:
+    id: str
+    name: str
+    text: str
+    tag: str
+    track: int
+    duration: int
+    intensity: int
+    color: str
+    start: str
+    end: str
+    repeat: str = "weekly"
+    interval: int = 14
+    flexibility: int = 2
+
+    @classmethod
+    def create(cls, year: int) -> TaskTemplate:
+        return cls(uid(), "Типовая задача", "", "", 1, 1, 2, PALETTE[0],
+                   date(year, 1, 1).isoformat(), date(year, 12, 31).isoformat())
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], year: int) -> TaskTemplate:
+        if not isinstance(data, dict):
+            raise ValueError("Некорректный шаблон в JSON")
+        template = cls(
+            str(data.get("id") or uid()), str(data.get("name", "Типовая задача")),
+            str(data.get("text", "")), str(data.get("tag", "")),
+            int(data.get("track", 1)), int(data.get("duration", 1)),
+            int(data.get("intensity", 2)), str(data.get("color", PALETTE[0])),
+            date.fromisoformat(str(data.get("start", f"{year}-01-01"))).isoformat(),
+            date.fromisoformat(str(data.get("end", f"{year}-12-31"))).isoformat(),
+            str(data.get("repeat", "weekly")), int(data.get("interval", 14)),
+            int(data.get("flexibility", 2)),
+        )
+        if not 1 <= template.track <= TRACKS:
+            raise ValueError(f"Некорректный трек в шаблоне «{template.name}»")
+        if not 1 <= template.duration <= 3650 or not 1 <= template.intensity <= 5:
+            raise ValueError(f"Некорректная длительность или нагрузка в «{template.name}»")
+        if template.start > template.end:
+            raise ValueError(f"Дата начала позже окончания в «{template.name}»")
+        if template.repeat not in REPEAT_KEYS:
+            raise ValueError(f"Неизвестный тип повтора в «{template.name}»")
+        if not 1 <= template.interval <= 365 or not 0 <= template.flexibility <= 7:
+            raise ValueError(f"Некорректный интервал или гибкость в «{template.name}»")
+        rgb(template.color)
+        return template
 
 
 class TaskEditor:
@@ -192,6 +251,222 @@ class TaskEditor:
         app.button(rects["cancel"], "Отмена")
 
 
+class TemplateManager:
+    """Редактор повторяющихся шаблонов задач."""
+
+    def __init__(self, app: Planner) -> None:
+        self.app = app
+        self.current: TaskTemplate | None = None
+        self.is_new = True
+        self.values: dict[str, str] = {}
+        self.repeat = "weekly"
+        self.color = PALETTE[0]
+        self.focus = "name"
+        self.error = ""
+        self.list_offset = 0
+        if app.templates:
+            self.select(app.templates[0])
+        else:
+            self.new_template()
+
+    def rects(self) -> dict[str, Any]:
+        app = self.app
+        box = pygame.Rect(max(20, (app.width - 920) // 2), 30, min(920, app.width - 40),
+                          min(700, app.height - 60))
+        result: dict[str, Any] = {"box": box}
+        result["list"] = pygame.Rect(box.x + 22, box.y + 96, 260, box.height - 180)
+        for index, field in enumerate(TEMPLATE_FIELDS):
+            result[field] = pygame.Rect(box.x + 465, box.y + 91 + index * 35, box.width - 490, 29)
+        result["repeat"] = pygame.Rect(box.x + 465, box.y + 456, 230, 32)
+        result["new"] = pygame.Rect(box.x + 22, box.bottom - 54, 120, 34)
+        result["save"] = pygame.Rect(box.right - 475, box.bottom - 54, 130, 34)
+        result["delete"] = pygame.Rect(box.right - 335, box.bottom - 54, 90, 34)
+        result["generate"] = pygame.Rect(box.right - 235, box.bottom - 54, 145, 34)
+        result["close"] = pygame.Rect(box.right - 80, box.bottom - 54, 60, 34)
+        result["palette_y"] = box.y + 513
+        return result
+
+    def select(self, template: TaskTemplate) -> None:
+        self.current, self.is_new = template, False
+        self.values = {key: str(getattr(template, key)) for key in TEMPLATE_FIELDS}
+        self.repeat, self.color = template.repeat, template.color
+        self.focus, self.error = "name", ""
+        index = next((i for i, item in enumerate(self.app.templates) if item.id == template.id), 0)
+        visible = max(1, (self.rects()["list"].height - 10) // 43)
+        if index < self.list_offset:
+            self.list_offset = index
+        elif index >= self.list_offset + visible:
+            self.list_offset = index - visible + 1
+
+    def new_template(self) -> None:
+        self.select(TaskTemplate.create(self.app.year))
+        self.is_new = True
+
+    def save_template(self) -> bool:
+        if not self.current:
+            return False
+        data = {key: value.strip() for key, value in self.values.items()}
+        data.update(id=self.current.id, repeat=self.repeat, color=self.color)
+        try:
+            if not data["name"]:
+                raise ValueError("У шаблона должно быть название")
+            template = TaskTemplate.from_dict(data, self.app.year)
+            index = next((i for i, item in enumerate(self.app.templates)
+                          if item.id == template.id), None)
+            if index is None:
+                self.app.templates.append(template)
+            else:
+                self.app.templates[index] = template
+            self.select(template)
+            self.app.message("Шаблон сохранён")
+            return True
+        except (ValueError, TypeError) as exc:
+            self.error = str(exc)
+            return False
+
+    def delete_template(self) -> None:
+        if self.is_new or not self.current:
+            self.new_template()
+            return
+        self.app.templates = [item for item in self.app.templates if item.id != self.current.id]
+        self.new_template() if not self.app.templates else self.select(self.app.templates[0])
+        visible = max(1, (self.rects()["list"].height - 10) // 43)
+        self.list_offset = max(0, min(self.list_offset, len(self.app.templates) - visible))
+        self.app.message("Шаблон удалён")
+
+    def handle(self, event: pygame.event.Event) -> bool:
+        app, rects = self.app, self.rects()
+        if event.type == pygame.MOUSEWHEEL:
+            visible = max(1, (rects["list"].height - 10) // 43)
+            self.list_offset = max(0, min(len(app.templates) - visible,
+                                          self.list_offset - event.y))
+            return True
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE:
+                return False
+            fields = list(TEMPLATE_FIELDS)
+            if event.key == pygame.K_TAB:
+                self.focus = fields[(fields.index(self.focus) + 1) % len(fields)]
+            elif event.key == pygame.K_RETURN:
+                self.save_template()
+            else:
+                value = self.values[self.focus]
+                if event.key == pygame.K_BACKSPACE:
+                    self.values[self.focus] = value[:-1]
+                elif event.key == pygame.K_DELETE:
+                    self.values[self.focus] = ""
+                elif event.unicode and event.unicode.isprintable():
+                    limit = 180 if self.focus in ("name", "text") else 40
+                    if len(value) < limit:
+                        self.values[self.focus] += event.unicode
+            return True
+
+        if event.type != pygame.MOUSEBUTTONDOWN or event.button != 1:
+            return True
+
+        visible = max(1, (rects["list"].height - 10) // 43)
+        for visible_index, template in enumerate(app.templates[self.list_offset:self.list_offset + visible]):
+            row = pygame.Rect(rects["list"].x + 5, rects["list"].y + 5 + visible_index * 43,
+                              rects["list"].width - 10, 38)
+            if row.collidepoint(event.pos):
+                self.select(template)
+                return True
+        if rects["new"].collidepoint(event.pos):
+            self.new_template()
+            return True
+        for field in TEMPLATE_FIELDS:
+            if rects[field].collidepoint(event.pos):
+                self.focus = field
+                return True
+        if rects["repeat"].collidepoint(event.pos):
+            index = (REPEAT_KEYS.index(self.repeat) + 1) % len(REPEAT_KEYS)
+            self.repeat = REPEAT_KEYS[index]
+            return True
+        palette_y = rects["palette_y"]
+        for index, color in enumerate(PALETTE):
+            if pygame.Rect(rects["box"].x + 470 + index * 34, palette_y, 25, 25).collidepoint(event.pos):
+                self.color = color
+                return True
+        if rects["save"].collidepoint(event.pos):
+            self.save_template()
+        elif rects["delete"].collidepoint(event.pos):
+            self.delete_template()
+        elif rects["generate"].collidepoint(event.pos):
+            if self.save_template():
+                app.generate_from_templates()
+                return False
+        elif rects["close"].collidepoint(event.pos) or not rects["box"].collidepoint(event.pos):
+            return False
+        return True
+
+    def draw(self) -> None:
+        app, rects = self.app, self.rects()
+        overlay = pygame.Surface((app.width, app.height), pygame.SRCALPHA)
+        overlay.fill((20, 29, 40, 125))
+        app.screen.blit(overlay, (0, 0))
+        box = rects["box"]
+        pygame.draw.rect(app.screen, C["panel"], box, border_radius=14)
+        pygame.draw.rect(app.screen, C["border"], box, 1, border_radius=14)
+        app.screen.blit(app.title_font.render("Автоматическое планирование", True, C["text"]),
+                        (box.x + 24, box.y + 18))
+        app.screen.blit(app.small.render("Повторение задаёт частоту, гибкость помогает выбирать менее загруженные даты.",
+                                         True, C["muted"]), (box.x + 24, box.y + 53))
+
+        list_rect = rects["list"]
+        app.screen.blit(app.bold.render("Шаблоны", True, C["text"]), (list_rect.x, list_rect.y - 25))
+        pygame.draw.rect(app.screen, (249, 251, 253), list_rect, border_radius=8)
+        pygame.draw.rect(app.screen, C["border"], list_rect, 1, border_radius=8)
+        visible = max(1, (list_rect.height - 10) // 43)
+        visible_templates = app.templates[self.list_offset:self.list_offset + visible]
+        for visible_index, template in enumerate(visible_templates):
+            row = pygame.Rect(list_rect.x + 5, list_rect.y + 5 + visible_index * 43,
+                              list_rect.width - 10, 38)
+            active = self.current and template.id == self.current.id and not self.is_new
+            pygame.draw.rect(app.screen, (225, 242, 250) if active else C["panel"], row,
+                             border_radius=6)
+            pygame.draw.rect(app.screen, C["accent"] if active else C["border"], row, 1,
+                             border_radius=6)
+            app.screen.blit(app.small.render(template.name[:28], True, C["text"]),
+                            (row.x + 9, row.y + 4))
+            subtitle = f"трек {template.track} · {REPEAT_MODES[REPEAT_KEYS.index(template.repeat)]}"
+            app.screen.blit(app.tiny.render(subtitle, True, C["muted"]), (row.x + 9, row.y + 21))
+        if not app.templates:
+            app.screen.blit(app.small.render("Пока нет шаблонов", True, C["muted"]),
+                            (list_rect.x + 14, list_rect.y + 16))
+
+        for field, label in TEMPLATE_FIELDS.items():
+            rect = rects[field]
+            app.screen.blit(app.small.render(label, True, C["muted"]), (box.x + 300, rect.y + 7))
+            pygame.draw.rect(app.screen, C["panel"], rect, border_radius=6)
+            active = field == self.focus
+            pygame.draw.rect(app.screen, C["accent"] if active else C["border"], rect,
+                             2 if active else 1, border_radius=6)
+            app.screen.blit(app.font.render(self.values.get(field, ""), True, C["text"]),
+                            (rect.x + 8, rect.y + 6))
+
+        repeat_y = rects["repeat"].y
+        app.screen.blit(app.small.render("Повторение", True, C["muted"]),
+                        (box.x + 300, repeat_y + 8))
+        mode = REPEAT_MODES[REPEAT_KEYS.index(self.repeat)]
+        app.button(rects["repeat"], mode)
+        app.screen.blit(app.small.render("Цвет задачи", True, C["muted"]),
+                        (box.x + 300, rects["palette_y"] + 6))
+        for index, color in enumerate(PALETTE):
+            swatch = pygame.Rect(box.x + 470 + index * 34, rects["palette_y"], 25, 25)
+            pygame.draw.rect(app.screen, rgb(color), swatch, border_radius=5)
+            pygame.draw.rect(app.screen, C["text"] if color == self.color else C["border"],
+                             swatch, 3 if color == self.color else 1, border_radius=5)
+
+        if self.error:
+            app.screen.blit(app.small.render(self.error[:70], True, C["danger"]),
+                            (box.x + 300, box.bottom - 91))
+        app.button(rects["new"], "+ Новый")
+        app.button(rects["save"], "Сохранить шаблон", primary=True)
+        app.button(rects["delete"], "Удалить", danger=True)
+        app.button(rects["generate"], "Распланировать год", primary=True)
+        app.button(rects["close"], "Закрыть")
+
+
 class Planner:
     def __init__(self) -> None:
         pygame.init()
@@ -213,8 +488,10 @@ class Planner:
         self.year = date.today().year
         self.year_input, self.year_active = str(self.year), False
         self.tasks: list[Task] = []
+        self.templates: list[TaskTemplate] = []
         self.selected: str | None = None
         self.editor: TaskEditor | None = None
+        self.template_manager: TemplateManager | None = None
         self.current_file: Path | None = None
         self.status, self.status_until = "Готово", 0
         self.day_width, self.scroll_day = DAY_WIDTH, 31
@@ -262,6 +539,7 @@ class Planner:
         y = self.layout["bar"].bottom + 25
         self.layout["left_btn"] = pygame.Rect(left + 145, y, 110, 34)
         self.layout["right_btn"] = pygame.Rect(left + 267, y, 110, 34)
+        self.layout["templates_btn"] = pygame.Rect(left + 389, y, 150, 34)
         self.clamp_scroll()
 
     def clamp_scroll(self) -> None:
@@ -272,6 +550,12 @@ class Planner:
     def set_year(self, year: int) -> None:
         if year not in YEAR_RANGE:
             raise ValueError("Год должен быть в диапазоне 1900–2200")
+        previous_year = self.year
+        for template in self.templates:
+            if (template.start == date(previous_year, 1, 1).isoformat()
+                    and template.end == date(previous_year, 12, 31).isoformat()):
+                template.start = date(year, 1, 1).isoformat()
+                template.end = date(year, 12, 31).isoformat()
         self.year, self.year_input = year, str(year)
         self.set_axis()
         self.scroll_day = 31
@@ -305,8 +589,8 @@ class Planner:
     def selected_task(self) -> Task | None:
         return next((task for task in self.tasks if task.id == self.selected), None)
 
-    def edit_task(self, task: Task | None = None) -> None:
-        is_new = task is None
+    def edit_task(self, task: Task | None = None, *, is_new: bool | None = None) -> None:
+        is_new = task is None if is_new is None else is_new
         self.editor = TaskEditor(task or Task.create(self.year), is_new)
 
     def save_task(self) -> None:
@@ -330,7 +614,8 @@ class Planner:
             if not 1 <= intensity <= 5:
                 raise ValueError("Напряжённость должна быть от 1 до 5")
             task = Task(editor.task.id, track, name, fields["text"].strip(), fields["tag"].strip(),
-                        start.isoformat(), duration, intensity, editor.color)
+                        start.isoformat(), duration, intensity, editor.color,
+                        editor.task.template_id)
             index = next((i for i, item in enumerate(self.tasks) if item.id == task.id), None)
             if index is None:
                 self.tasks.append(task)
@@ -352,9 +637,134 @@ class Planner:
     def duplicate_task(self, task: Task) -> Task:
         copy = Task.from_dict(asdict(task))
         copy.id = uid()
+        copy.template_id = ""
         self.tasks.append(copy)
         self.selected = copy.id
         return copy
+
+    @staticmethod
+    def add_months(value: date, months: int) -> date:
+        month_index = value.year * 12 + value.month - 1 + months
+        year, month_index = divmod(month_index, 12)
+        month = month_index + 1
+        return date(year, month, min(value.day, calendar.monthrange(year, month)[1]))
+
+    def template_dates(self, template: TaskTemplate, year_start: date,
+                       year_end: date) -> list[date]:
+        anchor, finish = date.fromisoformat(template.start), date.fromisoformat(template.end)
+        start, end = max(anchor, year_start), min(finish, year_end)
+        if start > end:
+            return []
+        if template.repeat == "monthly":
+            month_offset = max(0, (start.year - anchor.year) * 12 + start.month - anchor.month)
+            first = self.add_months(anchor, month_offset)
+            if first < start:
+                month_offset += 1
+                first = self.add_months(anchor, month_offset)
+            dates, index = [], month_offset
+            while first <= end:
+                dates.append(first)
+                index += 1
+                first = self.add_months(anchor, index)
+            return dates
+
+        step = {"daily": 1, "weekly": 7, "interval": template.interval}[template.repeat]
+        offset = max(0, (start - anchor).days)
+        index = (offset + step - 1) // step
+        current = anchor + timedelta(days=index * step)
+        dates = []
+        while current <= end:
+            dates.append(current)
+            current += timedelta(days=step)
+        return dates
+
+    @staticmethod
+    def choose_balanced_date(template: TaskTemplate, target: date, start: date, end: date,
+                             load: dict[date, float], track_load: dict[tuple[date, int], float]) -> date:
+        safe_shift = {
+            "daily": 0,
+            "weekly": 3,
+            "monthly": 7,
+            "interval": max(0, (template.interval - 1) // 2),
+        }[template.repeat]
+        flexibility = min(template.flexibility, safe_shift)
+        first = max(start, target - timedelta(days=flexibility))
+        last = min(end, target + timedelta(days=flexibility))
+        candidates = (first + timedelta(days=offset)
+                      for offset in range((last - first).days + 1))
+        best_date, best_score = target, float("inf")
+        for candidate in candidates:
+            day_load = [load.get(candidate + timedelta(days=i), 0.0)
+                        for i in range(min(template.duration, 366))]
+            track_conflicts = sum(track_load.get((candidate + timedelta(days=i), template.track), 0.0)
+                                  for i in range(min(template.duration, 366)))
+            score = sum(day_load) + max(day_load, default=0.0) * 2.0
+            score += track_conflicts * 8.0 + abs((candidate - target).days) * 0.35
+            if score < best_score:
+                best_date, best_score = candidate, score
+        return best_date
+
+    def generate_from_templates(self) -> None:
+        if not self.templates:
+            self.message("Создайте хотябы 1 шаблон")
+            return
+
+        year_start, year_end = date(self.year, 1, 1), date(self.year, 12, 31)
+        template_ids = {template.id for template in self.templates}
+        previous = len(self.tasks)
+        self.tasks = [
+            task for task in self.tasks
+            if not (task.template_id in template_ids and task.start_date.year == self.year)
+        ]
+        replaced = previous - len(self.tasks)
+
+        load: dict[date, float] = {}
+        track_load: dict[tuple[date, int], float] = {}
+        for task in self.tasks:
+            start = task.start_date
+            finish = start + timedelta(days=task.duration - 1)
+            first, last = max(start, year_start), min(finish, year_end)
+            if first > last:
+                continue
+            for offset in range((last - first).days + 1):
+                day = first + timedelta(days=offset)
+                load[day] = load.get(day, 0.0) + task.intensity
+                key = (day, task.track)
+                track_load[key] = track_load.get(key, 0.0) + task.intensity
+
+        pending: list[tuple[date, TaskTemplate, date, date]] = []
+        for template in self.templates:
+            start = max(date.fromisoformat(template.start), year_start)
+            end = min(date.fromisoformat(template.end), year_end)
+            pending.extend((target, template, start, end)
+                           for target in self.template_dates(template, year_start, year_end))
+
+        # Schedule heavier items first when two templates target the same date.
+        pending.sort(key=lambda item: (item[0], -(item[1].duration * item[1].intensity)))
+        generated = 0
+        for target, template, start, end in pending:
+            planned_date = self.choose_balanced_date(
+                template, target, start, end, load, track_load
+            )
+            task = Task(uid(), template.track, template.name, template.text, template.tag,
+                        planned_date.isoformat(), template.duration, template.intensity,
+                        template.color, template.id)
+            self.tasks.append(task)
+            first, last = max(planned_date, year_start), min(
+                planned_date + timedelta(days=task.duration - 1), year_end
+            )
+            for offset in range((last - first).days + 1):
+                day = first + timedelta(days=offset)
+                load[day] = load.get(day, 0.0) + task.intensity
+                key = (day, task.track)
+                track_load[key] = track_load.get(key, 0.0) + task.intensity
+            generated += 1
+
+        self.selected = None
+        details = f"Создано задач: {generated}"
+        if replaced:
+            details += f" · заменено прежних: {replaced}"
+        self.message(details, 6)
 
     @staticmethod
     def file_dialog(save: bool) -> Path | None:
@@ -378,8 +788,9 @@ class Planner:
             path = self.file_dialog(True)
             if path is None:
                 return
-            data = {"app": APP_NAME, "version": 1, "year": self.year,
-                    "tasks": [asdict(task) for task in self.tasks]}
+            data = {"app": APP_NAME, "version": 2, "year": self.year,
+                    "tasks": [asdict(task) for task in self.tasks],
+                    "templates": [asdict(template) for template in self.templates]}
             path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             self.current_file = path
             self.message(f"Сохранено: {path.name}")
@@ -394,15 +805,19 @@ class Planner:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 tasks = [Task.from_dict(item) for item in data]
+                templates = []
             elif isinstance(data, dict):
                 year = int(data.get("year", self.year))
                 if year not in YEAR_RANGE:
                     raise ValueError("В файле указан некорректный год")
                 tasks = [Task.from_dict(item) for item in data.get("tasks", [])]
+                templates = [TaskTemplate.from_dict(item, year)
+                             for item in data.get("templates", [])]
                 self.set_year(year)
             else:
                 raise ValueError("Неподдерживаемый формат JSON")
-            self.tasks, self.selected, self.current_file = tasks, None, path
+            self.tasks, self.templates = tasks, templates
+            self.selected, self.current_file = None, path
             self.message(f"Загружено задач: {len(tasks)}")
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             self.message(f"Ошибка загрузки JSON: {exc}", 5)
@@ -550,6 +965,7 @@ class Planner:
     def draw_footer(self) -> None:
         self.button(self.layout["left_btn"], "Влево")
         self.button(self.layout["right_btn"], "Вправо")
+        self.button(self.layout["templates_btn"], "Автоплан шаблонов", primary=True)
         if pygame.time.get_ticks() < self.status_until:
             label = self.small.render(self.status, True, C["muted"])
             self.screen.blit(label, (self.width - label.get_width() - 24, self.height - 25))
@@ -563,6 +979,8 @@ class Planner:
         self.draw_tooltip()
         if self.editor:
             self.editor.draw(self)
+        if self.template_manager:
+            self.template_manager.draw()
         pygame.display.flip()
 
     def scroll(self, days: int) -> None:
@@ -627,10 +1045,20 @@ class Planner:
     def mouse_down(self, event: pygame.event.Event) -> None:
         x, y = event.pos
         if event.button == 3:
+            grid = pygame.Rect(self.layout["left"], self.layout["top"], self.layout["width"],
+                               self.layout["bottom"] - self.layout["top"])
+            if not grid.collidepoint(event.pos):
+                return
             task = next((t for t in reversed(self.tasks) if self.task_rect(t).collidepoint(event.pos)), None)
             if task:
                 self.selected = task.id
                 self.edit_task(task)
+            else:
+                task = Task.create(self.year)
+                task.start_date = self.to_date(x)
+                task.track = self.to_track(y)
+                self.selected = None
+                self.edit_task(task, is_new=True)
             return
         if event.button != 1:
             return
@@ -651,6 +1079,9 @@ class Planner:
             return
         if self.layout["right_btn"].collidepoint(event.pos):
             self.scroll(7)
+            return
+        if self.layout["templates_btn"].collidepoint(event.pos):
+            self.template_manager = TemplateManager(self)
             return
         bar, thumb = self.layout["bar"], self.layout["thumb"]
         if thumb.inflate(0, 10).collidepoint(event.pos):
@@ -723,6 +1154,9 @@ class Planner:
             size = max(event.w, MIN_SIZE[0]), max(event.h, MIN_SIZE[1])
             self.screen = pygame.display.set_mode(size, pygame.RESIZABLE)
             self.layout_window()
+        elif self.template_manager:
+            if not self.template_manager.handle(event):
+                self.template_manager = None
         elif self.editor:
             if not self.editor.handle(event, self):
                 self.editor = None
